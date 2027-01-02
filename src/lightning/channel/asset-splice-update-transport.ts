@@ -5,6 +5,7 @@ import {
 import {
 	assetUpdateHistory,
 	rememberedAssetUpdate,
+	wholeRound,
 	type AssetUpdateEndRecord,
 	type IAssetUpdatePeerRecord
 } from '../storage/asset-update-history';
@@ -1095,10 +1096,19 @@ export class AssetSpliceUpdateTransport {
 				this.deliverRounds(s.id, BigInt(s.entry.height));
 				await this.afterSettlement(s.id);
 				this.roundEnded(s.id, s.peer, BigInt(s.entry.height));
+				this.closeRounds(s.id);
 			}
 		} catch (error) {
 			if (!(error instanceof AssetUpdateFundingUnavailable)) throw error;
 			s.waitingForFunding = true;
+		}
+	}
+	/** The rounds that both sides gave up leave what can still be needed of them. A round does not fail over it: the next one tries again. */
+	private closeRounds(id: string): void {
+		try {
+			this.runtime.storage.settleAssetUpdates(id);
+		} catch (error) {
+			this.report(id, `Settled asset rounds stay whole: ${errorText(error)}`);
 		}
 	}
 	private batchOf(s: Session): NonNullable<Session['batch']> {
@@ -1175,7 +1185,7 @@ export class AssetSpliceUpdateTransport {
 		const entry = this.remembered(id, height)?.entry;
 		if (!entry || entry.attempt !== digest.toString('hex')) return false;
 		const history = assetUpdateHistory(this.runtime.storage, id),
-			state = history.states.get(height);
+			state = wholeRound(history.states.get(height));
 		const stage = (name: string) => history.stages.get(height + '/' + name);
 		const revoke = stage('local-revoke');
 		if (!state || !revoke || !stage('peer-revoke')) return false;
@@ -1506,8 +1516,11 @@ export class AssetSpliceUpdateTransport {
 			const previousHeight = BigInt(s.entry.height) - 1n;
 			const previous =
 				previousHeight > 0n &&
-				assetUpdateHistory(this.runtime.storage, id).states.get(previousHeight)
-					?.peerCommitments;
+				wholeRound(
+					assetUpdateHistory(this.runtime.storage, id).states.get(
+						previousHeight
+					)
+				)?.peerCommitments;
 			if (
 				previous &&
 				previous.length === parts.length &&
@@ -1592,8 +1605,10 @@ export class AssetSpliceUpdateTransport {
 		)
 			return false;
 		if (s.completed) {
-			const prior = assetUpdateHistory(this.runtime.storage, id).states.get(
-				BigInt(s.entry.height)
+			const prior = wholeRound(
+				assetUpdateHistory(this.runtime.storage, id).states.get(
+					BigInt(s.entry.height)
+				)
 			);
 			// A subsequent interactive splice also tags its HTLC signatures. It has its own funding txid.
 			return prior?.peerCommitments.includes(raw.toString('hex')) === true;

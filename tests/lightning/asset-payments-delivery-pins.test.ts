@@ -54,6 +54,7 @@ import { assetUpdateHistory } from '../../src/lightning/storage/asset-update-his
 import { nextIdOf, profileAdd } from './helpers/asset-payments-outbox';
 import { finalBranchReaders } from '../../src/lightning/storage/final-branch-readers';
 import type { AssetUpdateChange } from '../../src/lightning/channel/asset-splice-update-provider';
+import { journalReads } from './helpers/journal-reads';
 import type { SqliteStorage } from '../../src/lightning/storage/sqlite-storage';
 
 const hex8 = (b: Buffer): string => b.toString('hex').slice(0, 8);
@@ -81,20 +82,13 @@ async function readsOf(
 	store: SqliteStorage,
 	run: () => Promise<void>
 ): Promise<number> {
-	const read = store.readAssetSpliceJournal.bind(store);
-	let reads = 0;
-	const stub = sinon.stub(store, 'readAssetSpliceJournal').callsFake(((
-		id: string
-	) => {
-		reads++;
-		return read(id);
-	}) as typeof store.readAssetSpliceJournal);
+	const reads = journalReads(store);
 	try {
 		await run();
 	} finally {
-		stub.restore();
+		reads.restore();
 	}
-	return reads;
+	return reads.count;
 }
 function declare(p: IConversionPair): void {
 	for (const h of p.dualFunding)

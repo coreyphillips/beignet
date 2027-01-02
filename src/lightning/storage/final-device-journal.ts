@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { FinalOpeningAuthority } from './final-opening-authority';
 import { decryptValue, encryptValue, hkdfKey } from './encryption';
-import { sha256 } from '../crypto/provider';
+import { frozen, openedRow, rowDigest, textHash } from './kept-texts';
 
 const scopes = [
 	'splice',
@@ -57,15 +57,14 @@ export interface IFinalJournalTail<T> extends IFinalJournalRead<T> {
 
 /**
  * One journal's verified prefix on one handle (#2187, the cached journal
- * reader, section 2): for each sequence 1..n the row's bytes, its event as
- * parsed when it was verified (#2338: never handed out, only copied) and the
- * chain hash after it, with the derived key and the authority object it was
- * verified under.
+ * reader, section 2): for each sequence 1..n its event as parsed when it was
+ * verified, frozen, since every read hands out the same one, and the chain
+ * hash after it, which is the SHA-256 of the row's bytes, with the derived key
+ * and the authority object it was verified under.
  */
 interface IVerifiedPrefix {
 	key: Buffer;
 	authority: FinalOpeningAuthority | null;
-	encoded: string[];
 	events: unknown[];
 	hashes: string[];
 	/**
@@ -94,6 +93,36 @@ const verifiedPrefixes = new WeakMap<
 	Database.Database,
 	Map<string, IVerifiedPrefix>
 >();
+
+/**
+ * A row whose record went: the SHA-256 that the chain and the signer have of it.
+ * A later record of the journal stands for it and names it in `cuts`. The row
+ * keeps its place, so every sequence and every head stays true.
+ */
+const CUT = 'sha256:';
+const isCut = (row: string): boolean => /^sha256:[0-9a-f]{64}$/.test(row);
+/** The SHA-256 of a row's record, also where that is all there is. */
+export const rowHash = (row: string): string =>
+	isCut(row) ? row.slice(CUT.length) : textHash(row);
+/** What a read gives in the place of such a record. */
+export const CUT_RECORD = Object.freeze({ kind: 'asset-update-cut' });
+/** A record that stands for the rows `cuts` of its journal (asset-update-settled.ts). */
+export interface ICuttingRecord {
+	kind: 'asset-update-settled';
+	cuts: number[];
+}
+/**
+ * The rows that the record at `sequence` stands for. None, if it does not name
+ * rows before it alone: then a row that is cut has no record, and is refused.
+ */
+export function cutsOf(event: unknown, sequence: number): readonly number[] {
+	const { kind, cuts } = event as Partial<ICuttingRecord>;
+	return kind === 'asset-update-settled' &&
+		Array.isArray(cuts) &&
+		cuts.every((n) => Number.isSafeInteger(n) && n >= 1 && n < sequence)
+		? cuts
+		: [];
+}
 
 /**
  * The prefix held for this journal, only under the same derived key and the
@@ -288,14 +317,14 @@ function trust(db: Database.Database, [scope, id, verified, at]: Kept): void {
 	if (watch(db) === undefined) return;
 	const stamp = stampOf(db, scope, id);
 	if (stamp === undefined || at !== stamp) return;
-	verified.trusted = verified.encoded.length;
+	verified.trusted = verified.hashes.length;
 	verified.stamp = stamp;
 }
 
 /**
  * Only the original device can extend these logs. A copied wallet can inspect its authenticated prefix.
  * Each handle keeps an `asset-splice` journal's verified prefix (#2187, the cached journal reader): a
- * read compares its rows with it byte for byte and asks the device only past its end, since a lifecycle
+ * read compares its rows with it by their SHA-256 and asks the device only past its end, since a lifecycle
  * slot is written once and a prefix is used only under the authority that verified it, which holds the
  * signer's exclusive lock (G1). While the handle's change watch shows none of a prefix's rows changed
  * since a top-level transaction committed it, a read selects only the rows past it (#2338, G2). The
@@ -372,7 +401,8 @@ export class FinalDeviceJournal {
 		// #2187, the cached journal reader (section 7): the asset-splice scope
 		// only, never with a checkpoint; any other read runs from slot 1 and
 		// neither reads nor keeps a prefix.
-		const cached = scope === 'asset-splice' && !checkpoint;
+		const long = scope === 'asset-splice';
+		const cached = long && !checkpoint;
 		const held = cached
 			? heldPrefix(this.db, prefix, key, this.authority)
 			: undefined;
@@ -400,29 +430,32 @@ export class FinalDeviceJournal {
 		) as JournalRow[];
 		if (held) touchPrefix(this.db, prefix, held);
 		// Section 2 step 3: the held slots that this transaction's rows still
-		// hold byte for byte. The first row out of sequence or rewritten ends
-		// the prefix, and the loop below meets it as before. Row i of `rows`
-		// is slot t + i + 1.
+		// hold byte for byte, by their SHA-256. The first row out of sequence or
+		// rewritten ends the prefix, and the loop below meets it as before. Row i
+		// of `rows` is slot t + i + 1.
 		let m = t;
 		while (
 			held &&
-			m < held.encoded.length &&
+			m < held.hashes.length &&
 			rows[m - t]?.sequence === m + 1 &&
-			rows[m - t].record === held.encoded[m]
+			rowHash(rows[m - t].record) === held.hashes[m] &&
+			isCut(rows[m - t].record) === (held.events[m] === CUT_RECORD)
 		)
 			m++;
-		const verified: IVerifiedPrefix = {
+		// With nothing new the held prefix is kept as it is. A record past it goes
+		// into a copy, so that a throw or a rollback leaves the held one.
+		const past = (): IVerifiedPrefix => ({
 			key,
 			authority: this.authority,
-			encoded: held ? held.encoded.slice(0, m) : [],
 			events: held ? held.events.slice(0, m) : [],
 			hashes: held ? held.hashes.slice(0, m) : [],
 			trusted: t,
 			...(t && { stamp: held!.stamp })
-		};
-		let hash = m
-			? verified.hashes[m - 1]
-			: sha256(Buffer.from(prefix)).toString('hex');
+		});
+		let verified = held && t === held.hashes.length ? held : past();
+		// The cut rows that no record has stood for yet.
+		const open = new Set<number>();
+		let hash = m ? verified.hashes[m - 1] : textHash(prefix);
 		// Slots inside the prefix are not asked again (section 2, G1): a
 		// lifecycle slot is written once, and a held prefix is used only under
 		// the authority that verified it, which holds the signer's exclusive
@@ -436,7 +469,7 @@ export class FinalDeviceJournal {
 						checkpointNames[scope] ?? 'splice'
 					} history differs from the original device`
 				);
-			const device = this.authority?.lifecycleEntry(slot);
+			const device = this.authority?.lifecycleRecord(slot);
 			if (row?.sequence !== undefined && row.sequence !== seq)
 				throw new Error('Final journal has missing records');
 			if (!row && !device) {
@@ -446,6 +479,7 @@ export class FinalDeviceJournal {
 							checkpointNames[scope] ?? 'splice'
 						} history exceeds the original device`
 					);
+				if (open.size) throw new Error('Final journal has missing records');
 				// Kept at the loop's return, not after commit (section 4): a held
 				// prefix is a memo of verified bytes, compared with the rows of
 				// each later read before any of it is used. A throw keeps the
@@ -457,10 +491,35 @@ export class FinalDeviceJournal {
 				}
 				return readOf(verified, seq - 1, hash, after);
 			}
-			const encoded = row?.record ?? device!;
-			if (this.authority && encoded !== device)
+			// What this database lacks it gets from the signer: the text, or the
+			// SHA-256 of a record that a later one stands for.
+			const encoded = row?.record ?? device!.text ?? CUT + device!.hash;
+			const fill = (): void => {
+				if (!row)
+					this.db
+						.prepare(
+							'INSERT INTO final_lifecycle_log (scope,channel_id,sequence,record) VALUES(?,?,?,?)'
+						)
+						.run(scope, id, seq, encoded);
+			};
+			const cut = long && isCut(encoded);
+			const digest = long ? rowHash(encoded) : rowDigest(this.db, encoded);
+			if (this.authority && digest !== device?.hash)
 				throw new Error('Final journal differs from the original device');
-			const plain = decryptValue(key, encoded);
+			if (cut) {
+				open.add(seq);
+				fill();
+				hash = digest;
+				if (verified === held) verified = past();
+				verified.events.push(CUT_RECORD);
+				verified.hashes.push(hash);
+				continue;
+			}
+			// The asset journal is long, and its held prefix keeps each record
+			// as it was parsed. The others are short and read whole each time.
+			const plain = long
+				? decryptValue(key, encoded)
+				: openedRow(this.db, key, encoded);
 			const entry = JSON.parse(plain) as {
 				sequence: number;
 				previous: string;
@@ -472,15 +531,11 @@ export class FinalDeviceJournal {
 				entry.event === undefined
 			)
 				throw new Error('Invalid final journal chain');
-			if (!row)
-				this.db
-					.prepare(
-						'INSERT INTO final_lifecycle_log (scope,channel_id,sequence,record) VALUES(?,?,?,?)'
-					)
-					.run(scope, id, seq, encoded);
-			hash = sha256(Buffer.from(encoded)).toString('hex');
-			verified.encoded.push(encoded);
-			verified.events.push(entry.event);
+			if (long) for (const n of cutsOf(entry.event, seq)) open.delete(n);
+			fill();
+			hash = digest;
+			if (verified === held) verified = past();
+			verified.events.push(cached ? frozen(entry.event) : entry.event);
 			verified.hashes.push(hash);
 		}
 	}
@@ -504,6 +559,94 @@ export class FinalDeviceJournal {
 		}, 'deferred');
 	}
 
+	/** Whether the signer has the text of any of these records of the channel's asset journal. */
+	holdsText(channelId: string, sequences: readonly number[]): boolean {
+		return !!this.authority?.holdsText(
+			this.prefix('asset-splice', channelId),
+			sequences
+		);
+	}
+
+	/**
+	 * Cut the rows that the record at `by` stands for down to their SHA-256, all
+	 * of them or none: here, and once that is committed in the signer. That record
+	 * was committed before, in both. It and the rows are read from the files again
+	 * at this moment, and `stands` says of what was read whether the one has all
+	 * that is still needed of the others. Of a row that is cut here already it
+	 * gets what the signer has, or `CUT_RECORD` where that is cut too, which the
+	 * signer does only after this. False when it does not, and then nothing is cut.
+	 */
+	cutRows<T extends ICuttingRecord>(
+		id: string,
+		by: number,
+		stands: (record: T, rows: readonly unknown[]) => boolean
+	): boolean {
+		const { authority } = this;
+		if (this.db.inTransaction || !authority)
+			throw new Error('The rows of a journal are cut by themselves');
+		const scope = 'asset-splice',
+			prefix = this.prefix(scope, id);
+		const select = this.db
+			.prepare(
+				'SELECT record FROM final_lifecycle_log WHERE scope=? AND channel_id=? AND sequence=?'
+			)
+			.pluck();
+		const now = (n: number): string | undefined =>
+			select.get(scope, id, n) as string | undefined;
+		let cuts: readonly number[] = [];
+		const stood = this.transaction((): boolean => {
+			this.readPrefix(scope, id);
+			const held = verifiedPrefixes.get(this.db)!.get(prefix)!;
+			const open = (row: string | undefined, n: number): unknown => {
+				if (row === undefined || rowHash(row) !== held.hashes[n - 1])
+					throw new Error('Final journal differs from the original device');
+				return isCut(row)
+					? CUT_RECORD
+					: (JSON.parse(decryptValue(held.key, row)) as { event: unknown })
+							.event;
+			};
+			// What SQLite has of the files in memory goes first.
+			this.db.pragma('shrink_memory');
+			const record = open(now(by), by) as T;
+			cuts = cutsOf(record, by);
+			const rows = cuts.map(now);
+			const records = rows.map((row, i) =>
+				open(
+					row !== undefined && isCut(row)
+						? authority.lifecycleRecord(prefix + '/' + cuts[i])?.text ?? row
+						: row,
+					cuts[i]
+				)
+			);
+			if (!cuts.length || !stands(record, records)) return false;
+			const whole = cuts.flatMap((n, i) => (isCut(rows[i]!) ? [] : [[n, i]]));
+			if (!whole.length) return true;
+			const cut = this.db.prepare(
+				'UPDATE final_lifecycle_log SET record=? WHERE scope=? AND channel_id=? AND sequence=? AND record=?'
+			);
+			const events = held.events.slice();
+			for (const [n, i] of whole) {
+				if (
+					cut.run(CUT + held.hashes[n - 1], scope, id, n, rows[i]).changes !== 1
+				)
+					throw new Error('Could not cut a settled row');
+				events[n - 1] = CUT_RECORD;
+			}
+			const verified = { ...held, events, trusted: 0 };
+			keepPrefix(this.db, prefix, verified);
+			this.kept?.push([scope, id, verified, keptStamp(this.db, scope, id)]);
+			return true;
+		}, 'immediate');
+		if (!stood) return false;
+		this.db.pragma('shrink_memory');
+		return authority.cutRecords(prefix, by, cuts, (n) => {
+			const row = now(n);
+			return row === undefined
+				? undefined
+				: { hash: rowHash(row), cut: isCut(row) };
+		});
+	}
+
 	read<T>(
 		scope: Scope,
 		id: string,
@@ -523,7 +666,7 @@ export class FinalDeviceJournal {
 	 * `after` when the journal's chain at `after.sequence` is `after.hash`
 	 * (#2338): then the records through it are the ones that head was read
 	 * with, byte for byte. Otherwise, or with no head, every record, with
-	 * `after` 0. Only the records returned are copied.
+	 * `after` 0.
 	 */
 	readAfter<T>(
 		scope: Scope,
@@ -554,8 +697,7 @@ export class FinalDeviceJournal {
 		return this.transaction((): IFinalJournalHead => {
 			// The cached reader inside this transaction (#2187, the cached
 			// journal reader, section 4, T3). The append keeps nothing: the
-			// next read decrypts the new record once (decision 6). Its prior
-			// read copies only what follows the head (#2338).
+			// next read decrypts the new record once (decision 6).
 			const prior = this.readPrefix(scope, id, undefined, head);
 			if (prior.sequence !== head.sequence || prior.hash !== head.hash)
 				throw new Error('Final journal head changed');
@@ -575,43 +717,16 @@ export class FinalDeviceJournal {
 					'INSERT INTO final_lifecycle_log (scope,channel_id,sequence,record) VALUES(?,?,?,?)'
 				)
 				.run(scope, id, sequence, encoded);
-			return { sequence, hash: sha256(Buffer.from(encoded)).toString('hex') };
+			return { sequence, hash: textHash(encoded) };
 		}, 'immediate');
 	}
 }
 
 /**
- * A fresh copy of a parsed JSON value (#2338): new objects and arrays with
- * the same keys in the same order, sharing only its strings, numbers,
- * booleans and nulls, which cannot be changed. So it is what `JSON.parse` of
- * the same text gives (a `__proto__` key stays an own property), at the cost
- * of its objects and arrays, not of its text.
- */
-function copyParsed(value: unknown): unknown {
-	if (typeof value !== 'object' || value === null) return value;
-	if (Array.isArray(value)) return value.map(copyParsed);
-	const copy: Record<string, unknown> = {};
-	for (const key of Object.keys(value)) {
-		const v = copyParsed((value as Record<string, unknown>)[key]);
-		if (key === '__proto__')
-			Object.defineProperty(copy, key, {
-				value: v,
-				writable: true,
-				enumerable: true,
-				configurable: true
-			});
-		else copy[key] = v;
-	}
-	return copy;
-}
-
-/**
  * What a read returns (#2338): with `after` undefined every record, as
  * before; else the tail form, with only the records after `after` when the
- * verified chain at its sequence is its hash. Each record is a fresh copy of
- * the event parsed when its row was verified (#2187 section 6: each read
- * returns fresh objects, the same as a decrypt would give), so a record is
- * parsed once per held prefix and copied, not parsed, on each read.
+ * verified chain at its sequence is its hash. The list is the reader's own. A
+ * held prefix's records are the same ones at each read, frozen.
  */
 function readOf<T>(
 	verified: IVerifiedPrefix,
@@ -626,7 +741,7 @@ function readOf<T>(
 		verified.hashes[after.sequence - 1] === after.hash
 			? after.sequence
 			: 0;
-	const records = verified.events.slice(from).map((e): T => copyParsed(e) as T);
+	const records = verified.events.slice(from) as T[];
 	return after === undefined
 		? { records, sequence, hash }
 		: { records, sequence, hash, after: from };
@@ -645,13 +760,11 @@ export function checkFinalLifecycleBackup(
 		.iterate() as Iterable<
 		JournalRow & { scope: string; channel_id: string }
 	>) {
-		if (
-			(
-				find.get(row.scope, row.channel_id, row.sequence) as
-					| { record: string }
-					| undefined
-			)?.record !== row.record
-		)
+		const saved = find.get(row.scope, row.channel_id, row.sequence) as
+			| { record: string }
+			| undefined;
+		// A row that was cut since is there: another record stands for it.
+		if (!saved || rowHash(saved.record) !== rowHash(row.record))
 			throw new Error('Cannot roll back a final lifecycle journal');
 	}
 }

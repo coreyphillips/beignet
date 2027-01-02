@@ -3627,6 +3627,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				if (nodeFs().lstatSync(marker, { throwIfNoEntry: false }))
 					throw new Error('Final wallet has a pending legacy restore');
 			}
+			const log = (message: string): void => this.log('warn', message);
 			let store: SqliteStorage;
 			try {
 				store = this.generatedFinalBinding
@@ -3635,13 +3636,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 							dbPath,
 							binding,
 							// One of an earlier generation runs only where it was made.
-							opts.assetConversion ? { onlyCopy: opts.onlyCopy } : undefined
+							opts.assetConversion
+								? { onlyCopy: opts.onlyCopy, log }
+								: undefined
 					  );
 			} catch (error) {
 				throw walletRefusal(error);
 			}
 			this.generatedFinalBinding = undefined;
 			this.storage = store;
+			store.walletLog = log;
 			if (store.signerAtStart === 'bound')
 				this.log(
 					'warn',

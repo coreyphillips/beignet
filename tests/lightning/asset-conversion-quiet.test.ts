@@ -1539,7 +1539,7 @@ describe('Asset conversion quiet from layout_ack (#2151 step 4a, section 8 quiet
 						},
 						'readPrefix'
 					),
-					sinon.spy(FinalOpeningAuthority.prototype, 'lifecycleEntry')
+					sinon.spy(FinalOpeningAuthority.prototype, 'lifecycleRecord')
 				];
 				try {
 					const q = conversionQuiet(p.managers[0], p.id);

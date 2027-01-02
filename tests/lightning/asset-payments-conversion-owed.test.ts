@@ -76,7 +76,11 @@ async function start(p: IConversionPair): Promise<string | undefined> {
 function readsOf(store: SqliteStorage): { count: number } {
 	const reads = { count: 0 };
 	const own = store as unknown as Record<string, (...a: unknown[]) => unknown>;
-	for (const name of ['assetSpliceUpdateHead', 'readAssetSpliceJournal']) {
+	for (const name of [
+		'assetSpliceUpdateHead',
+		'readAssetSpliceJournal',
+		'readAssetSpliceJournalAfter'
+	]) {
 		const was = own[name].bind(store);
 		own[name] = (...a: unknown[]): unknown => {
 			reads.count++;

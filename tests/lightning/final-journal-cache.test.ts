@@ -166,7 +166,8 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 			SqliteStorage.openFinalWallet(file, binding),
 			null
 		));
-		expect(c.take(), '(a) the open').to.deep.equal(counts(30, 31));
+		// Two more looks past the end: for rounds to close, and what closed ones left.
+		expect(c.take(), '(a) the open').to.deep.equal(counts(30, 33));
 		const first = reopened.readAssetSpliceJournal(id);
 		expect(c.take(), '(a) the first read after the open').to.deep.equal(
 			counts(0, 1)
@@ -762,7 +763,7 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 		expect(textOf(same(c, id, '(d) the original'))).to.equal('ok 6');
 	});
 
-	it('J7. fresh objects: writes into everything a read returns never reach the next read', () => {
+	it('J7. shared records: each read gives its own list of the same records, which no writer can change', () => {
 		interface INested {
 			n: number;
 			list: unknown[];
@@ -782,12 +783,19 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 			expect(r, 'round ' + round).to.deep.equal(pristine);
 			const nested = (k: number): unknown[] =>
 				r.records[k].list[1] as unknown[];
-			r.records[0].n = 99;
-			r.records[1].list.push('pushed');
-			nested(1).splice(0, 1);
-			(nested(2)[1] as { deep: unknown[] }).deep.push(7);
-			r.records[2].map.a!.b = 'written';
-			delete r.records[3].map.a;
+			for (const [i, kept] of store
+				.readAssetSpliceJournal<INested>(id)
+				.records.entries())
+				expect(r.records[i], 'the same record').to.equal(kept);
+			for (const write of [
+				(): unknown => (r.records[0].n = 99),
+				(): unknown => r.records[1].list.push('pushed'),
+				(): unknown => nested(1).splice(0, 1),
+				(): unknown => (nested(2)[1] as { deep: unknown[] }).deep.push(7),
+				(): unknown => (r.records[2].map.a!.b = 'written'),
+				(): unknown => delete r.records[3].map.a
+			])
+				expect(write).to.throw(TypeError);
 			r.records.push({ n: -1, list: [], map: {} });
 			r.records.splice(1, 1);
 			r.records.reverse();
@@ -852,7 +860,7 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 		expect(textOf(same(store, id, '(c) the store after'))).to.equal('ok 4');
 	});
 
-	it('J9. scope: the other scopes and a checkpoint read of asset-splice decrypt every record on every read', () => {
+	it('J9. scope: the other scopes open each record once and ask the device for it at every read, and a checkpoint read of asset-splice opens every record', () => {
 		const { store, id } = fresh(6);
 		// The asset-splice journal first: the store reads the channel-type
 		// scope with each of its reads in generation 6.
@@ -874,12 +882,13 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 		const seen: string[] = [];
 		for (const scope of scopes) {
 			const c = counted(store, id, scope);
-			const d: number[] = [];
+			const d: string[] = [];
 			for (let k = 0; k < 2; k++) {
 				expect(journal.read(scope, id).sequence).to.equal(3);
-				d.push(c.take().decrypts);
+				const { decrypts, lookups } = c.take();
+				d.push(`${decrypts} of ${lookups - 1}`);
 			}
-			seen.push(scope + ' ' + d.join(' and '));
+			seen.push(scope + ' ' + d.join(', then '));
 		}
 		const c = counted(store, id);
 		const d: number[] = [];
@@ -889,11 +898,11 @@ describe('The cached journal reader (#2187, contract section 15 with v1.1)', fun
 		}
 		seen.push('asset-splice with a checkpoint ' + d.join(' and '));
 		expect(seen).to.deep.equal([
-			'splice 3 and 3',
-			'channel-type 3 and 3',
-			'conversion 3 and 3',
-			'conversion-attempt 3 and 3',
-			'asset-recovery-frame 3 and 3',
+			'splice 1 of 3, then 0 of 3',
+			'channel-type 1 of 3, then 0 of 3',
+			'conversion 1 of 3, then 0 of 3',
+			'conversion-attempt 1 of 3, then 0 of 3',
+			'asset-recovery-frame 1 of 3, then 0 of 3',
 			'asset-splice with a checkpoint 3 and 3'
 		]);
 	});

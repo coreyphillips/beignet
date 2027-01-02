@@ -45,7 +45,8 @@ import { createTaprootFundingScript } from '../../../src/lightning/script/fundin
 import type { IAssetSpliceExitBranch } from '../../../src/lightning/storage/asset-splice-exit-proofs';
 import {
 	assetSpliceUpdateHead,
-	assetUpdateHistory
+	assetUpdateHistory,
+	type IAssetUpdateSecured
 } from '../../../src/lightning/storage/asset-update-history';
 import type { IFinalLedgerState } from '../../../src/lightning/storage/final-channel-updates';
 import type { FinalOpeningAuthority } from '../../../src/lightning/storage/final-opening-authority';
@@ -1305,7 +1306,9 @@ export function assetParentBranch(
 	id: string,
 	n: number
 ): IFinalExitBranch {
-	const state = assetUpdateHistory(store, id).states.get(BigInt(n));
+	const state = assetUpdateHistory(store, id).states.get(BigInt(n)) as
+		| IAssetUpdateSecured
+		| undefined;
 	if (!state) throw new Error('fixture: no secured asset state at ' + n);
 	return { type: 'asset', feeratePerKw: state.feerate, ...state.members[0] };
 }

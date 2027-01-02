@@ -3,6 +3,7 @@ import {
 	currentAssetRecord,
 	refuseRecordedAssetSplice,
 	spliceBoundDigest,
+	wholeRound,
 	type IAssetUpdateSecured
 } from './asset-update-history';
 import { Transaction } from 'bitcoinjs-lib';
@@ -211,7 +212,7 @@ function verifyRecovery(
 	const seedOfZero = stateNumber === '0' && record?.stateNumber === '0';
 	if (stateNumber !== '0' || record) {
 		const history = assetUpdateHistory(store, id),
-			state = history.states.get(BigInt(stateNumber));
+			state = wholeRound(history.states.get(BigInt(stateNumber)));
 		if (
 			!state ||
 			(!seedOfZero &&

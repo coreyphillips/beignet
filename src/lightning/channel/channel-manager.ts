@@ -48,6 +48,7 @@ import {
 	ownRefusedAt,
 	rememberedAssetUpdate
 } from '../storage/asset-update-history';
+import { isWhole } from '../storage/asset-update-given-up';
 import { BeignetCustomSubtype } from '../message/custom';
 import {
 	AssetSpliceTransport,
@@ -16784,7 +16785,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					(!typeRecord || this.eraReconciled(candidate.channelId, typeRecord))
 				)
 					dataLoss = true;
-				const active = asset?.closing ?? asset?.active?.candidate;
+				const closing = asset?.closing;
 				// The era's adopted splice goes ahead of the record's funding it
 				// spent (#2151 Step 5c2a, section 7 and v1.1 item 14): the attempts
 				// are the current era's, so an earlier era's splice, which a
@@ -16794,7 +16795,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					adopted ??
 					typeRecord?.funding ??
 					candidate;
-				const fundingRef = asset?.closing?.funding ?? adoptedRef;
+				const fundingRef = closing?.funding ?? adoptedRef;
 				const activeTx = bitcoin.Transaction.fromHex(fundingRef.fundingTxHex);
 				const previousFundingTxids = this.finalFundingsUpTo(
 					candidate.channelId,
@@ -16814,11 +16815,15 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					latest?.members.find(
 						(m) => m.fundingTxid === txid && m.outputIndex === index
 					);
+				// Both halves of a round have the same balances, and of one that
+				// was given up the peer's is left.
 				const live =
-					asset?.closing?.localRecovery ??
+					(closing && isWhole(closing)
+						? closing.localRecovery
+						: closing?.remoteRecovery) ??
 					current(activeTx.getId(), fundingRef.fundingOutputIndex)
 						?.localRecovery ??
-					active?.localRecovery;
+					asset?.active?.candidate.localRecovery;
 				const splicing =
 					!!asset?.pending.length &&
 					!dataLoss &&

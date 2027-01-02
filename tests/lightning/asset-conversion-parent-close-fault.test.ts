@@ -45,7 +45,7 @@ function failNextCommit(
 	unread = false
 ): { failed: () => boolean; heal: () => void } {
 	const commit = device.commitLifecycleEntry.bind(device);
-	const read = device.lifecycleEntry.bind(device);
+	const read = device.lifecycleRecord.bind(device);
 	let failed = false;
 	let down = false;
 	const commits = sinon
@@ -59,8 +59,8 @@ function failNextCommit(
 			throw new Error('fixture: one write failure');
 		});
 	const reads = sinon
-		.stub(device, 'lifecycleEntry')
-		.callsFake((slot: string): string | null => {
+		.stub(device, 'lifecycleRecord')
+		.callsFake((slot: string): ReturnType<typeof read> => {
 			if (down && slot.startsWith(SCOPE))
 				throw new Error('fixture: the scope does not read');
 			return read(slot);

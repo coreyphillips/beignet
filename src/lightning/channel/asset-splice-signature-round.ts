@@ -4,7 +4,8 @@ import {
 	assetUpdateHistory,
 	currentAssetSeedHeight,
 	refuseRecordedAssetSplice,
-	spliceBoundDigest
+	spliceBoundDigest,
+	wholeRound
 } from '../storage/asset-update-history';
 import type {
 	IAssetUpdateHtlcSigner,
@@ -287,7 +288,9 @@ export class AssetSpliceSignatureRound {
 			throw new Error('Asset commitment update still in progress');
 		this.ledger =
 			layout.stateNumber > 0n
-				? assetUpdateHistory(store, this.id).states.get(layout.stateNumber)
+				? wholeRound(
+						assetUpdateHistory(store, this.id).states.get(layout.stateNumber)
+				  )
 				: undefined;
 		if (
 			(layout.stateNumber > 0n &&

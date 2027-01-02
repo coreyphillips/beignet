@@ -23,6 +23,7 @@ import {
 	requestExit,
 	type IOutboxWorld
 } from './helpers/asset-payments-outbox';
+import { journalReads } from './helpers/journal-reads';
 import type { AssetUpdateChange } from '../../src/lightning/channel/asset-splice-update-provider';
 
 const add = (
@@ -75,23 +76,16 @@ describe('Routed asset payments: pins of the outbox, the pump and its closes (#2
 	it('off the profile a version 1 add round reads the journal as at the base: the bar reads it only for version 2 (v1.1 NIT-4)', async () => {
 		w = await outboxWorld({ payments: [false, false] });
 		w.enabled[0] = w.enabled[1] = false;
-		let reads = 0;
-		for (const i of [0, 1]) {
-			const store = w.store(i);
-			const read = store.readAssetSpliceJournal.bind(store);
-			store.readAssetSpliceJournal = ((id: string) => {
-				reads++;
-				return read(id);
-			}) as typeof store.readAssetSpliceJournal;
-		}
+		const reads = journalReads(w.store(0), w.store(1));
 		expect(await w.start(0, [v1Add(0n, 1)])).to.equal('resolved');
 		await w.drain();
 		// Measured at 99902cac in the same world, with no port there (815),
 		// plus six journal reads from `revocation()` checking its stored
 		// `local-revoke` before it saves (the revocation replay, #2187 Step 6
 		// R1c), plus four from #2339's two named writes (the peer exits and
-		// the secured state, which read once each, on each side).
-		expect(reads).to.equal(825);
+		// the secured state, which read once each, on each side), plus four
+		// from the look for settled rounds to close (two on each side).
+		expect(reads.count).to.equal(829);
 		expect(heads(w)).to.deep.equal([
 			'next=2 inProgress=false',
 			'next=2 inProgress=false'

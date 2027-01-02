@@ -48,6 +48,7 @@ import {
 	assetUpdateHistory,
 	namedBundles,
 	peerExitsBytes,
+	wholeRound,
 	type AssetUpdateEvent,
 	type IAssetUpdatePeerExits,
 	type IAssetUpdateSecured
@@ -203,7 +204,7 @@ export class AssetSpliceUpdateBatch {
 		const history = assetUpdateHistory(store, id);
 		if (history.latest && BigInt(history.latest.height) > height)
 			throw new Error('Asset update height already superseded');
-		this.prior = history.states.get(height - 1n);
+		this.prior = wholeRound(history.states.get(height - 1n));
 		if (
 			height > 1n &&
 			(!this.prior ||
@@ -1113,7 +1114,7 @@ export class AssetSpliceUpdateBatch {
 				throw new Error('Invalid asset commitment peer partial');
 			return raw[i];
 		});
-		const old = this.fresh().states.get(this.height);
+		const old = wholeRound(this.fresh().states.get(this.height));
 		if (old) {
 			if (
 				JSON.stringify(ordered.map(hex)) !== JSON.stringify(old.peerCommitments)
@@ -1166,7 +1167,7 @@ export class AssetSpliceUpdateBatch {
 		);
 	}
 	revocation(): Buffer {
-		const s = this.fresh().states.get(this.height);
+		const s = wholeRound(this.fresh().states.get(this.height));
 		if (!s)
 			throw new Error(
 				'Cannot revoke before all asset exits and their recovery proofs are durable'

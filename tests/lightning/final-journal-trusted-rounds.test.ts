@@ -89,10 +89,12 @@ describe('Payment rounds read the journal by what is new (#2338)', function () {
 					// reads are the round's own, both sides together. With #2334 the fee
 					// round also appends the channel's two bundle events on each side, and
 					// each round's two named writes (peer exits, secured) read once each.
+					// The history reads only what follows its last head, no whole journal.
+					// One read on each side is the look for rounds to close.
 					expect(seen).to.deep.equal([
-						'fee: appended 15 and 15, parsed 30, selected 15 and 15, 836 reads',
-						'add: appended 14 and 14, parsed 28, selected 14 and 14, 878 reads',
-						'fulfil: appended 15 and 15, parsed 30, selected 15 and 15, 872 reads'
+						'fee: appended 15 and 15, parsed 30, selected 15 and 15, 600 reads',
+						'add: appended 14 and 14, parsed 28, selected 14 and 14, 636 reads',
+						'fulfil: appended 15 and 15, parsed 30, selected 15 and 15, 631 reads'
 					]);
 					// With nothing appended since, a read on each side selects and
 					// parses nothing.
