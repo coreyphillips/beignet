@@ -722,10 +722,21 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	async getScriptHashHistory(
 		scriptHash: string
 	): Promise<Array<{ txid: string; height: number }>> {
-		const result = await this.withTimeout(
-			this.electrum.getAddressScriptHashesHistory([scriptHash]),
-			`getScriptHashHistory(${scriptHash.slice(0, 8)}...)`
-		);
+		const read = (): ReturnType<Electrum['getAddressScriptHashesHistory']> =>
+			this.withTimeout(
+				this.electrum.getAddressScriptHashesHistory([scriptHash]),
+				`getScriptHashHistory(${scriptHash.slice(0, 8)}...)`
+			);
+		// The client's short timer can expire while this thread is busy.
+		// History returns its message directly, unlike listUnspent's JSON.
+		let result = await read();
+		for (
+			let attempt = 1;
+			attempt < 3 && result.isErr() && result.error.message === 'Timed Out.';
+			attempt++
+		) {
+			result = await read();
+		}
 		if (result.isErr()) {
 			throw new Error(`Failed to get script hash history: ${result.error}`);
 		}
