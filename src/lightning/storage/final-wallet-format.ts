@@ -5,7 +5,8 @@ import {
 	SIGNER_TABLE,
 	protectOriginalBackupDestination,
 	verifyStagedDaemonDevice,
-	markOpeningBackup
+	markOpeningBackup,
+	FinalOpeningAuthority
 } from './final-opening-authority';
 import {
 	nodeWalletFiles,
@@ -125,8 +126,18 @@ export function assertUnusedWalletPath(path: string): void {
 export function assertLegacyWalletFile(path: string): void {
 	if (nodeFs().lstatSync(path + SIGNER_SUFFIX, { throwIfNoEntry: false }))
 		throw new Error('An original final wallet requires its bound opener');
+	assertLegacyWalletDatabase(path);
+}
+
+/** Inspect the database even if a stray signer is beside it. */
+export function assertLegacyWalletDatabase(path: string): void {
+	if (hasFinalWalletFormat(path))
+		throw new Error('Final wallet requires its bound opener');
+}
+
+export function hasFinalWalletFormat(path: string): boolean {
 	const status = nodeFs().statSync(path, { throwIfNoEntry: false });
-	if (!status || status.size < 512) return;
+	if (!status || status.size < 512) return false;
 	const Sqlite = loadBetterSqlite3();
 	const db = new Sqlite(path, {
 		readonly: true,
@@ -134,7 +145,15 @@ export function assertLegacyWalletFile(path: string): void {
 		timeout: 0
 	});
 	try {
+		if (
+			db
+				.prepare("SELECT 1 FROM sqlite_master WHERE name='final_wallet_format'")
+				.get()
+		)
+			return true;
+		// Partial final schemas and signer files are not ordinary databases.
 		checkWalletFormat(db);
+		return false;
 	} finally {
 		db.close();
 	}
@@ -498,6 +517,113 @@ export async function backUpWalletFile(
 		} finally {
 			backup.close();
 		}
+	} finally {
+		fs.rmSync(stage, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Capture the database before the signer so any difference can be replayed.
+ * Use the live SQLite handles only. Closing an fs descriptor to either file
+ * here would drop this process's SQLite locks.
+ */
+export async function backUpWalletPair(
+	db: Database.Database,
+	signer: FinalOpeningAuthority,
+	destination: string,
+	key: Buffer,
+	identity: string,
+	overwrite: boolean,
+	checkProgress: (old: Database.Database, next: Database.Database) => void
+): Promise<void> {
+	const fs = nodeFs();
+	const Sqlite = loadBetterSqlite3();
+	const signerPath = destination + SIGNER_SUFFIX;
+	const stage = fs.mkdtempSync(destination + '.backup-');
+	const dbFile = nodePath.join(stage, 'wallet.db');
+	const signerFile = dbFile + SIGNER_SUFFIX;
+	const parent = nodePath.dirname(destination);
+	const files = [signerFile, dbFile];
+	try {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			for (const file of files) nodeWalletFiles.remove(file);
+			await db.backup(dbFile);
+			await signer.backup(signerFile);
+			for (const file of files) {
+				if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
+				const copy = new Sqlite(file, { fileMustExist: true });
+				try {
+					copy.pragma('journal_mode = DELETE');
+				} finally {
+					copy.close();
+				}
+				syncPath(file);
+			}
+			const next = new Sqlite(dbFile, { readonly: true, fileMustExist: true });
+			try {
+				const known = next.prepare(
+					'SELECT 1 FROM final_opening_candidates WHERE channel_id=?'
+				);
+				// A whole new channel cannot be reconstructed from signer records.
+				if (!signer.signedOpenings().every((id) => known.get(id))) continue;
+				const existing = [destination, signerPath].map((file) => {
+					const status = fs.lstatSync(file, { throwIfNoEntry: false });
+					if (status && (!overwrite || !status.isFile() || status.nlink !== 1))
+						throw new Error('Backup destination already exists: ' + file);
+					if (
+						sidecars.some((s) =>
+							fs.lstatSync(file + s, { throwIfNoEntry: false })
+						)
+					)
+						throw new Error('Backup destination has SQLite sidecars');
+					return !!status;
+				});
+				const replace = existing.every(Boolean);
+				if (replace) {
+					const old = new Sqlite(destination, {
+						readonly: true,
+						fileMustExist: true,
+						timeout: 0
+					});
+					try {
+						checkWalletFormat(old, key, identity);
+						const previous = FinalOpeningAuthority.find(
+							old,
+							destination,
+							key,
+							identity,
+							nodeWalletFiles
+						);
+						try {
+							if (!previous || !signer.mayReplace(previous))
+								throw new Error(
+									'Only an older backup pair of this wallet can be replaced'
+								);
+							checkProgress(old, next);
+						} finally {
+							previous?.close();
+						}
+					} finally {
+						old.close();
+					}
+				} else if (existing.some(Boolean))
+					throw new Error('Cannot replace an incomplete backup pair');
+				// Publish in reverse order. Interruption cannot leave a newer DB
+				// with an older signer. A new backup never replaces a racing writer.
+				for (const [from, to] of [
+					[signerFile, signerPath],
+					[dbFile, destination]
+				]) {
+					if (replace) fs.renameSync(from, to);
+					else fs.linkSync(from, to);
+					syncDirectory(parent);
+				}
+				return;
+			} finally {
+				next.close();
+			}
+		}
+		throw new Error('Final channel opening raced with pair backup, retry');
 	} finally {
 		fs.rmSync(stage, { recursive: true, force: true });
 	}

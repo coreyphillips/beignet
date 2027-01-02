@@ -9266,6 +9266,35 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 					if (session.peer !== peerPubkey || (finalId && finalId !== id))
 						return;
 					if (
+						type === MessageType.ERROR &&
+						this.finalTransport.reestablishing(id)
+					) {
+						const storage = this.config.finalOpening!.storage;
+						const candidate = storage.loadFinalOpening(id);
+						if (
+							candidate &&
+							!storage.loadFinalLocalTxSignatures(id) &&
+							candidate.inputs.some((input) => input.isLocal)
+						) {
+							let reason: string | undefined;
+							try {
+								const err = decodeErrorMessage(payload);
+								if (err.channelId.equals(wireId)) {
+									reason =
+										err.data.toString('utf8').replace(/\0/g, '').trim() ||
+										'Peer rejected final opening';
+								}
+							} catch {
+								// Malformed ERROR payload does not abandon.
+							}
+							if (
+								reason !== undefined &&
+								this.finalTransport.abandon(id, reason, false)
+							)
+								return;
+						}
+					}
+					if (
 						this.finalSplice?.handles(id, type, payload) ||
 						type === MessageType.TX_INIT_RBF ||
 						type === MessageType.TX_ACK_RBF ||
@@ -12086,7 +12115,14 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 	private handleChannelReestablish(peerPubkey: string, payload: Buffer): void {
 		let msg: ReturnType<typeof decodeChannelReestablishMessage>;
 		try {
-			msg = decodeChannelReestablishMessage(payload);
+			const unknownFinal =
+				!!this.finalTransport &&
+				payload.length >= 32 &&
+				!this.findChannelByChannelId(payload.subarray(0, 32));
+			msg = decodeChannelReestablishMessage(
+				payload,
+				unknownFinal ? { finalTaproot: true } : undefined
+			);
 		} catch (err) {
 			this.failChannelForUndecodablePayload(
 				peerPubkey,

@@ -52,6 +52,21 @@ export function capsuleRestoreMarkerPath(dbPath: string): string {
 	);
 }
 
+/** The marker outlives both renames and the enrollment of the restored database. */
+export function pendingFinalCapsule(dbPath: string): boolean {
+	try {
+		const file = capsuleRestoreMarkerPath(dbPath);
+		if (!nodeFs().existsSync(file)) return false;
+		const marker = JSON.parse(nodeFs().readFileSync(file, 'utf8'));
+		return (
+			marker?.version === 1 && marker.tier === 2 && marker.finalGeneration === 6
+		);
+	} catch {
+		// The install path reports malformed markers.
+		return false;
+	}
+}
+
 /** The refusals that `beignet start` prints under their own code: an app has an answer to each. */
 export const START_REFUSALS: ReadonlySet<string> =
 	new Set<BeignetErrorCodeValue>([
@@ -75,18 +90,13 @@ export function walletRefusal(error: unknown): unknown {
 
 /** What in the settings keeps a wallet from being upgraded. */
 export function refuseUpgradeSettings(settings: Settings): void {
-	const { recoveryMode = 'off', recoveryAutoApply } = settings;
+	const { recoveryMode = 'off' } = settings;
 	if (
 		settings.recoveryGuardians?.length ||
 		recoveryMode === 'async-remote' ||
 		recoveryMode === 'quorum'
 	)
 		throw new BeignetError('GUARDIANS_ON', GUARDIANS_ON);
-	if (recoveryMode !== 'off' || recoveryAutoApply)
-		throw new BeignetError(
-			'RECOVERY_MODE_ON',
-			'A wallet that can hold assets runs with the recovery mode off: turn it off first'
-		);
 }
 const GUARDIANS_ON =
 	'This wallet keeps its state with guardians, and one that can hold assets cannot: turn them off first';
@@ -94,6 +104,7 @@ const GUARDIANS_ON =
 /** A restore that the next start would finish. */
 export function refusePendingRestore(dbPath: string): void {
 	for (const marker of [
+		dbPath + '.restoring-pair',
 		capsuleRestoreMarkerPath(dbPath),
 		dbRestoreMarkerPath(dbPath)
 	])
@@ -164,10 +175,16 @@ export function optionsForWallet(
 	} catch {
 		// Its opening says what is wrong with it.
 	}
-	const assets = opts.upgradeWallet || generation === 6;
+	const assets =
+		opts.upgradeWallet || generation === 6 || pendingFinalCapsule(dbPath);
 	if (!assets && generation !== 0) return opts;
 	if (assets) refuseUpgradeSettings(opts);
-	return { ...opts, finalTaprootWallet: assets, assetConversion: assets };
+	return {
+		...opts,
+		finalTaprootWallet: assets,
+		assetConversion: assets,
+		...(assets && generation === 6 && { upgradeWallet: false })
+	};
 }
 
 /** The wallet of a stopped daemon, as its config names it. */

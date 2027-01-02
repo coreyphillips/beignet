@@ -83,12 +83,17 @@ import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import { dbRestoreMarkerPath, holdDbRestoredChannels } from './restore';
 import {
 	capsuleRestoreMarkerPath,
+	pendingFinalCapsule,
 	optionsForWallet,
 	upgradeWalletFile,
 	walletRefusal
 } from './wallet-upgrade';
 import { writeAssetChannelFrame } from './asset-channel-frame';
-import { deriveBackupMacKey, writeBackupMac } from './backup-mac';
+import {
+	backupMacPath,
+	deriveBackupMacKey,
+	writeBackupMac
+} from './backup-mac';
 import { deviceBoundRefusal } from './device-bound';
 import { readFinalChannelPeers } from './final-channel-peers';
 import {
@@ -103,9 +108,14 @@ import {
 } from '../lightning/storage/final-wallet-network';
 import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
 import { requireFinalAssetProvider } from '../lightning/node/final-asset-provider';
-import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
+import {
+	assertLegacyWalletFile,
+	hasFinalWalletFormat,
+	type IFinalWalletBinding
+} from '../lightning/storage/final-wallet-format';
+import { nodeWalletFiles } from '../lightning/storage/final-wallet-files';
+import { SIGNER_SUFFIX } from '../lightning/storage/final-opening-authority';
 import { requireLegacyWallet } from '../lightning/storage/wallet-format-guard';
-import { assertLegacyWalletFile } from '../lightning/storage/final-wallet-format';
 import {
 	finalUnproven,
 	finalUnprovenKey
@@ -572,13 +582,20 @@ export interface BeignetNodeOptions
 	/**
 	 * Make this wallet one that can hold assets before it starts, in its place: the same words, node, coins, history and open channels.
 	 * Nothing happens to one that is. Without a database here it makes the wallet of `mnemonic`.
-	 * It refuses with RECOVERY_MODE_ON, GUARDIANS_ON, RESTORE_PENDING, OLD_ASSET_CHANNEL, WALLET_ROW_UNREADABLE or WALLET_IN_USE, and has changed nothing then.
+	 * It refuses with GUARDIANS_ON, RESTORE_PENDING, OLD_ASSET_CHANNEL, WALLET_ROW_UNREADABLE or WALLET_IN_USE, and has changed nothing then.
 	 */
 	upgradeWallet?: boolean;
 	/**
 	 * The person's word, for one start, that no other copy of this wallet runs. A wallet that can hold assets, was moved or put back from a copy, and has such a channel open asks for it with WALLET_MOVED.
 	 */
 	onlyCopy?: boolean;
+	/**
+	 * The person's word, for one start, to replace a missing, damaged, older, or
+	 * outdated opening signer on a generation 6 wallet with open final channels.
+	 * Pre-existing open final channels are marked data-loss and wait for each
+	 * peer's on-chain close while ordinary channels and on-chain coins continue.
+	 */
+	acceptLostSigner?: boolean;
 	/** Enroll a new regtest wallet for type-80 payments, splicing and closes. */
 	finalCommitmentUpdates?: boolean;
 	/** Enroll a fresh regtest wallet for dual-funded asset channel opening. */
@@ -1107,6 +1124,8 @@ interface ICapsuleRestoreMarker {
 	keep: string;
 	head: { writerEpoch: string; latestSequence: string };
 	tier: 2;
+	/** Present when a Tier 2 capsule restore targeted an empty generation 6 wallet. */
+	finalGeneration?: 6;
 }
 
 /**
@@ -3403,7 +3422,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				);
 			}
 		}
-		for (const name of ['upgradeWallet', 'onlyCopy'] as const)
+		for (const name of [
+			'upgradeWallet',
+			'onlyCopy',
+			'acceptLostSigner'
+		] as const)
 			if (opts[name] !== undefined && typeof opts[name] !== 'boolean')
 				throw new BeignetError('INVALID_PARAMS', `${name} must be a boolean`);
 		const { mnemonic: words } = opts;
@@ -3500,8 +3523,13 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			) ||
 				opts.storage ||
 				opts.storageEncryption === false ||
-				(opts.recoveryMode !== undefined && opts.recoveryMode !== 'off') ||
-				opts.recoveryAutoApply ||
+				(opts.recoveryMode !== undefined &&
+					opts.recoveryMode !== 'off' &&
+					!(
+						opts.assetConversion === true &&
+						opts.recoveryMode === 'peer-storage'
+					)) ||
+				(opts.recoveryAutoApply && opts.assetConversion !== true) ||
 				opts.recoveryGuardians?.length)
 		)
 			throw new BeignetError(
@@ -3615,6 +3643,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			encryptionKey = deriveStorageKey(this.walletSeed());
 		}
 
+		if (nodeFs().existsSync(dbPath + '.restoring-pair'))
+			throw new BeignetError(
+				'RESTORE_PENDING',
+				'Pair installation was interrupted. Run restore db again before starting.'
+			);
 		this._storageEncryptionKey = encryptionKey;
 		if (opts.finalTaprootWallet) {
 			const Sqlite = sqliteStorageClass();
@@ -3629,7 +3662,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				network: networkName,
 				nodeId
 			};
-			if (opts.upgradeWallet) {
+			if (opts.assetConversion && pendingFinalCapsule(dbPath)) {
+				this.finishStagedCapsuleRestore(dbPath);
+			} else if (opts.upgradeWallet) {
 				if (!nodeFs().existsSync(dbPath)) {
 					const fresh = new Sqlite(dbPath, undefined, { encryptionKey });
 					fresh.open();
@@ -3638,13 +3673,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				if (upgradeWalletFile(dbPath, binding, this.nodeSecret(), opts))
 					this.log('info', 'This wallet can hold assets from now on');
 			}
-			for (const marker of [
-				capsuleRestoreMarkerPath(dbPath),
-				dbRestoreMarkerPath(dbPath)
-			]) {
-				if (nodeFs().lstatSync(marker, { throwIfNoEntry: false }))
-					throw new Error('Final wallet has a pending legacy restore');
-			}
+			if (
+				nodeFs().lstatSync(capsuleRestoreMarkerPath(dbPath), {
+					throwIfNoEntry: false
+				}) ||
+				(!opts.assetConversion &&
+					nodeFs().lstatSync(dbRestoreMarkerPath(dbPath), {
+						throwIfNoEntry: false
+					}))
+			)
+				throw new Error('Final wallet has a pending legacy restore');
 			const log = (message: string): void => this.log('warn', message);
 			let store: SqliteStorage;
 			try {
@@ -3655,7 +3693,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 							binding,
 							// One of an earlier generation runs only where it was made.
 							opts.assetConversion
-								? { onlyCopy: opts.onlyCopy, log }
+								? {
+										onlyCopy: opts.onlyCopy,
+										acceptLostSigner: opts.acceptLostSigner,
+										log
+								  }
 								: undefined
 					  );
 			} catch (error) {
@@ -3674,9 +3716,26 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					'warn',
 					'The signer file of this wallet was missing or not its own. No channel needed it, and it was made anew'
 				);
+			else if (store.signerAtStart === 'replaced')
+				this.log(
+					'warn',
+					'The signer file of this wallet was replaced with acceptLostSigner. Pre-existing open final channels are marked data-loss and await peer close on chain'
+				);
 			store.assertFinalDaemonIdentity(nodeId);
 			if (opts.mainnetRulesOnRegtest) turnOnMainnetRules(store);
 			this._bootOpts = opts;
+			if (opts.assetConversion) {
+				const dbRestore = holdDbRestoredChannels(dbPath, this.storage);
+				if (dbRestore) {
+					this.log(
+						'warn',
+						'Database was restored from a backup that cannot be proven ' +
+							'current, so its ordinary channels are held: no automatic force close and ' +
+							'no new HTLCs. Closing one from this node needs acceptStaleStateRisk',
+						{ ...dbRestore }
+					);
+				}
+			}
 			return;
 		}
 		// A Tier 2 capsule restore that crashed mid-swap left its durable
@@ -3719,7 +3778,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 		this.autoGossipSync = opts.autoGossipSync ?? true;
 		this.peerStorageEnabled =
-			!opts.finalTaprootWallet && (opts.peerStorageEnabled ?? true);
+			(!opts.finalTaprootWallet || opts.assetConversion === true) &&
+			(opts.peerStorageEnabled ?? true);
 		this.rapidGossipSync = opts.rapidGossipSync ?? true;
 		this.rapidGossipSyncUrl = opts.rapidGossipSyncUrl;
 		if (opts.recoveryLeaseCheckIntervalMs !== undefined) {
@@ -7071,7 +7131,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				staged: path.basename(stagedPath),
 				keep: path.basename(keptPath),
 				head,
-				tier: 2
+				tier: 2,
+				...(this._bootOpts?.assetConversion
+					? { finalGeneration: 6 as const }
+					: {})
 			};
 			try {
 				writeFileAtomic(
@@ -7143,18 +7206,34 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			const opts = this._bootOpts!;
 			let uncoveredEntries: IStaticChannelBackup['channels'] = [];
 			try {
-				this.storage = new Sqlite(
-					dbPath,
-					(err) => {
-						this.log('warn', 'Skipped corrupted storage row during load', {
-							error: err instanceof Error ? err.message : String(err)
-						});
-					},
-					this._storageEncryptionKey
-						? { encryptionKey: this._storageEncryptionKey }
-						: undefined
-				);
-				this.storage.open();
+				if (opts.finalTaprootWallet && opts.assetConversion) {
+					const nodeId = getPublicKey(this.nodeSecret()).toString('hex');
+					const binding: IFinalWalletBinding = {
+						encryptionKey: this._storageEncryptionKey!,
+						assetConversion: true,
+						network: this.networkName,
+						nodeId
+					};
+					const log = (message: string): void => this.log('warn', message);
+					const store = Sqlite.openFinalWallet(dbPath, binding, { log });
+					store.walletLog = log;
+					store.assertFinalDaemonIdentity(nodeId);
+					if (opts.mainnetRulesOnRegtest) turnOnMainnetRules(store);
+					this.storage = store;
+				} else {
+					this.storage = new Sqlite(
+						dbPath,
+						(err) => {
+							this.log('warn', 'Skipped corrupted storage row during load', {
+								error: err instanceof Error ? err.message : String(err)
+							});
+						},
+						this._storageEncryptionKey
+							? { encryptionKey: this._storageEncryptionKey }
+							: undefined
+					);
+					this.storage.open();
+				}
 				await this.prepareRecovery(opts);
 				await this.buildNode(opts);
 				// Every row the journal carried is now a live channel; what the
@@ -7728,14 +7807,46 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 		const stagedPath = path.join(this.requireDataDir(), marker.staged);
 		const keptPath = path.join(this.requireDataDir(), marker.keep);
-		for (const file of [dbPath, stagedPath, keptPath])
-			assertLegacyWalletFile(file);
+		const isGen6 = marker.finalGeneration === 6;
+		const gen6Binding = (): IFinalWalletBinding => {
+			if (!this._storageEncryptionKey)
+				throw new Error('Generation 6 capsule restore requires encryption key');
+			return {
+				encryptionKey: this._storageEncryptionKey,
+				assetConversion: true,
+				network: this.networkName,
+				nodeId: getPublicKey(this.nodeSecret()).toString('hex')
+			};
+		};
+		if (isGen6) {
+			assertLegacyWalletFile(stagedPath);
+		} else {
+			for (const file of [dbPath, stagedPath, keptPath])
+				assertLegacyWalletFile(file);
+		}
 		const sidecars = ['-wal', '-shm'];
 		const moveAside = (): void => {
 			// The restore verified emptiness before writing the marker; verify
 			// again here so a database that somehow gained channel state in
 			// between is never moved out from under its channels.
 			const Sqlite = sqliteStorageClass();
+			if (isGen6 && hasFinalWalletFormat(dbPath)) {
+				const binding = gen6Binding();
+				if (Sqlite.walletGeneration(dbPath, binding.encryptionKey) !== 6)
+					throw new Error('Final wallet requires its bound opener');
+				const current = Sqlite.openFinalWallet(dbPath, binding, {});
+				try {
+					assertEmptyTarget(current);
+				} finally {
+					current.close();
+				}
+				nodeWalletFiles.rename(dbPath, keptPath);
+				nodeWalletFiles.rename(
+					dbPath + SIGNER_SUFFIX,
+					keptPath + SIGNER_SUFFIX
+				);
+				return;
+			}
 			const current = new Sqlite(
 				dbPath,
 				() => {
@@ -7772,6 +7883,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				}
 			}
 			fs.renameSync(stagedPath, dbPath);
+
 			this.log('info', 'Capsule restore installed', {
 				head: marker.head,
 				previous: marker.keep
@@ -7785,6 +7897,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					`the database exists; the previous database may be at ` +
 					`${marker.keep}. Inspect the data directory before starting`
 			);
+		}
+		if (isGen6 && !hasFinalWalletFormat(dbPath)) {
+			// The new database can be in place even if the process died before enrollment.
+			const Sqlite = sqliteStorageClass();
+			Sqlite.upgradeToFinalWallet(dbPath, gen6Binding());
 		}
 		fs.unlinkSync(markerPath);
 	}
@@ -9154,15 +9271,13 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	): Promise<T> {
 		return this._runOnchainSend(async () => {
 			await this._fundingProvider?.renewClaimCoins();
+			if (
+				this._bootOpts?.assetSplice ||
+				this._bootOpts?.assetSpliceRecovery ||
+				this._bootOpts?.assetConversion
+			)
+				await this.walletFundingProvider(undefined).renewFinalOpeningPledges();
 			return this.wallet.withSendLock(async (locked) => {
-				if (
-					this._bootOpts?.assetSplice ||
-					this._bootOpts?.assetSpliceRecovery ||
-					this._bootOpts?.assetConversion
-				)
-					await this.walletFundingProvider(
-						undefined
-					).renewFinalOpeningPledges();
 				await this._closesProvider()?.freezeHeldSponsorCoins();
 				return fn(locked);
 			});
@@ -19360,7 +19475,44 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	}
 
 	/**
-	 * The live database, its sidecars and the instance lock. A node on
+	 * Back up the live database and (for generation 6 final wallets) its opening
+	 * signer in safe order (database first, signer second), preserving origin
+	 * binding and writing a MAC for each file.
+	 */
+	async backupPair(
+		destPath: string,
+		options?: { overwrite?: boolean }
+	): Promise<{
+		path: string;
+		macPath: string;
+		signerPath: string | null;
+		signerMacPath: string | null;
+	}> {
+		const sqlite = this.sqlite();
+		if (!sqlite) {
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'backupPair() copies the SQLite database; this node runs on the storage passed to create()'
+			);
+		}
+		const { dbPath, signerPath } = await sqlite.backupPair(destPath, options);
+		const macKey = deriveBackupMacKey(this.walletSeed());
+		await writeBackupMac(macKey, dbPath);
+		let signerMacPath: string | null = null;
+		if (signerPath) {
+			await writeBackupMac(macKey, signerPath);
+			signerMacPath = backupMacPath(signerPath);
+		}
+		return {
+			path: dbPath,
+			macPath: backupMacPath(dbPath),
+			signerPath,
+			signerMacPath
+		};
+	}
+
+	/**
+	 * The live database, its signer and sidecars, and the instance lock. A node on
 	 * injected storage has no database file, so only its lock, if it holds one.
 	 */
 	storageFiles(): string[] {
@@ -19369,11 +19521,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const dbPath = nodeFs().realpathSync.native(
 			path.join(dataDir, `${this.networkName}.db`)
 		);
+		const signerPath = `${dbPath}${SIGNER_SUFFIX}`;
 		return [
 			dbPath,
 			`${dbPath}-wal`,
 			`${dbPath}-shm`,
 			`${dbPath}-journal`,
+			signerPath,
+			`${signerPath}-wal`,
+			`${signerPath}-shm`,
+			`${signerPath}-journal`,
 			path.join(dataDir, `${this.networkName}.lock`)
 		];
 	}

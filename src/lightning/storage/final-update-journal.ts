@@ -75,7 +75,7 @@ export function preserveFinalJournal(
 /** Always reconcile with the original device before exposing an exit or signing. */
 export function currentFinalJournal(
 	db: Database.Database,
-	authority: FinalOpeningAuthority,
+	authority: FinalOpeningAuthority | null,
 	id: string,
 	key: Buffer
 ): FinalJournalEntry | null {
@@ -84,6 +84,7 @@ export function currentFinalJournal(
 			'SELECT sequence, record FROM final_channel_update_log WHERE channel_id=? ORDER BY sequence DESC LIMIT 1'
 		)
 		.get(id) as Row | undefined;
+	if (!authority) return last ? decode(last, key) : null;
 	if (
 		last &&
 		authority.lifecycleEntry('update/' + id + '/' + last.sequence) !==

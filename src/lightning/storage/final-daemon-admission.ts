@@ -53,7 +53,10 @@ export function finalDaemonForNode(config: INodeConfig): Admission | undefined {
 	}
 	if (
 		config.network !== finalNetworkOf(storage).network ||
-		config.recovery?.enabled ||
+		(config.recovery?.enabled &&
+			(!entry.storage.supportsAssetConversion ||
+				config.recovery.durability !== 'local' ||
+				!!config.recovery.barrier)) ||
 		config.chainBackend !== entry.chainBackend ||
 		config.fundingProvider !== entry.fundingProvider ||
 		getPublicKey(config.nodePrivateKey).toString('hex') !== entry.nodeId

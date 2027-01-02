@@ -24,7 +24,11 @@
  * originals, which is what makes the rebuilt tables byte-identical.
  */
 
-import { requireLegacyWallet } from '../storage/wallet-format-guard';
+import {
+	finalWalletStorage,
+	requireLegacyWallet,
+	requireOrdinaryChannels
+} from '../storage/wallet-format-guard';
 import { assertLegacyCommitmentProfile } from '../channel/commitment-profile';
 import type { IChannelState } from '../channel/channel-state';
 import { aes256GcmDecrypt, aes256GcmEncrypt } from '../crypto/provider';
@@ -878,7 +882,7 @@ export class RecoveryJournal implements IRecoveryJournalSink {
 		recoveryId: Buffer,
 		options: IRecoveryJournalOptions = {}
 	) {
-		requireLegacyWallet(storage);
+		requireOrdinaryChannels(storage);
 		if (!journalSupported(storage)) {
 			throw new Error('Storage backend does not support the recovery journal');
 		}
@@ -900,6 +904,15 @@ export class RecoveryJournal implements IRecoveryJournalSink {
 			options.durability,
 			options.onDurabilityRefused
 		);
+		if (
+			(storage as { [finalWalletStorage]?: boolean })[finalWalletStorage] ===
+				true &&
+			this.durability !== 'local'
+		) {
+			throw new Error(
+				'Final wallet recovery journal supports local (peer-storage) durability only'
+			);
+		}
 		this.retainFrom = options.retainFrom;
 		// `this.durability` is already resolved above, sticky rule included, so
 		// a chain that was forced into quorum mode also loses the ceiling.
@@ -2813,7 +2826,7 @@ export function assertNoJournalResidue(target: IStorageBackend): void {
 
 /** Throw when the reconstruction target already holds journaled state. */
 export function assertEmptyTarget(target: IStorageBackend): void {
-	requireLegacyWallet(target);
+	requireOrdinaryChannels(target);
 	if (target.saveFforVoucher && !target.loadAllFforVouchers)
 		throw new Error('Restore target cannot enumerate FFOR voucher custody');
 	// A target that can write path_id rows but cannot enumerate them could
@@ -2833,7 +2846,12 @@ export function assertEmptyTarget(target: IStorageBackend): void {
 	// counter check a target holding undecodable rows would read as empty
 	// and the restore would proceed over them (issue #317).
 	const corruptBefore = target.corruptRowCount?.();
+	const final = target as IStorageBackend & {
+		supportsAssetConversion?: boolean;
+		loadFinalOpenings(): unknown[];
+	};
 	const dirty =
+		(final.supportsAssetConversion && final.loadFinalOpenings().length > 0) ||
 		(target.loadAllFforVouchers?.() ?? []).length > 0 ||
 		target.loadAllChannels().length > 0 ||
 		// Key indices are safety-critical residue too: an orphaned row
