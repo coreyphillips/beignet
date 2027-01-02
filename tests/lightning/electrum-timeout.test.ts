@@ -9,6 +9,85 @@ import { expect } from 'chai';
 import { ElectrumBackend } from '../../src/lightning/chain/electrum-backend';
 import { ChainBackendUnavailableError } from '../../src/lightning/chain/chain-watcher';
 import { Electrum } from '../../src/electrum';
+import { err as failedRead, ok } from '../../src/utils/result';
+
+describe('Electrum script history retries', () => {
+	const script = '03'.repeat(32);
+	const tx = { tx_hash: '83'.repeat(32), height: 42 };
+	const read = (
+		answers: unknown[]
+	): {
+		run: () => ReturnType<ElectrumBackend['getScriptHashHistory']>;
+		seen: string[][];
+	} => {
+		const seen: string[][] = [];
+		const source = {
+			getAddressScriptHashesHistory: async (
+				hashes: string[]
+			): Promise<unknown> => {
+				seen.push(hashes);
+				return answers.shift();
+			}
+		};
+		const backend = new ElectrumBackend(source as unknown as Electrum);
+		return { run: backend.getScriptHashHistory.bind(backend, script), seen };
+	};
+
+	it('accepts an explicit empty history after a timeout', async () => {
+		const { run, seen } = read([
+			failedRead('Timed Out.'),
+			ok({ data: [{ result: [] }] })
+		]);
+		expect(await run()).to.deep.equal([]);
+		expect(seen).to.deep.equal([[script], [script]]);
+	});
+
+	for (const attempts of [1, 2, 3]) {
+		it('accepts a complete result on read ' + attempts, async () => {
+			const { run, seen } = read([
+				...Array(attempts - 1).fill(failedRead('Timed Out.')),
+				ok({ data: [{ result: [tx] }] })
+			]);
+			expect(await run()).to.deep.equal([
+				{ txid: tx.tx_hash, height: tx.height }
+			]);
+			expect(seen).to.deep.equal(Array(attempts).fill([script]));
+		});
+	}
+
+	for (const [name, replies, reason] of [
+		['three timeouts', Array(3).fill(failedRead('Timed Out.')), 'Timed Out.'],
+		[
+			'a server error containing the words',
+			[failedRead('server replied Timed Out.')],
+			'server replied'
+		],
+		['a disconnect', [failedRead('disconnected')], 'disconnected'],
+		[
+			'another error after a timeout',
+			[failedRead('Timed Out.'), failedRead('offline')],
+			'offline'
+		],
+		[
+			'a refusal after a timeout',
+			[failedRead('Timed Out.'), ok({ data: [{ error: 'busy' }] })],
+			'busy'
+		],
+		['an incomplete reply', [ok({ data: [] })], 'no answer']
+	] as const) {
+		it('fails on ' + name, async () => {
+			const { run, seen } = read([...replies]);
+			let failure: unknown;
+			try {
+				await run();
+			} catch (e) {
+				failure = e;
+			}
+			expect(String(failure)).to.include(reason);
+			expect(seen).to.deep.equal(Array(replies.length).fill([script]));
+		});
+	}
+});
 
 describe('Electrum funding UTXO retries', () => {
 	it('repeats a timed out listunspent and requires the later positive result', async () => {

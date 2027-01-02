@@ -14,6 +14,11 @@ It is about final channels. The parts up to [What the close brings](#what-the-cl
 - **Some claims need a coin of the wallet.** They are those of payments on this side's own commitment, and on an asset channel those on the peer's as well. They take the coins in turn. On a channel without assets, those come first that have to be home soon and where half of the payment pays today's rate for its claim: what this side sent on for another, and what it received and has 18 blocks or fewer left for. Then come the others with a deadline, and last its own, which can wait. In each group the largest is first. A payment there that cannot pay for such a claim at 1 sat/vB is not claimed, and no coin is set aside for it: under about 525 sats that this side sent, or 555 that it received.
 - **Coins are set aside.** The wallet's coins that a child or a claim spends are set aside, as those of an opening and a splice are. So is what a child, or a claim on an asset channel, gives back. The balance counts them, and a send cannot use them. `GET /utxos` lists them as `frozen`. A send that finds no other coin fails with `No inputs specified in setupTransaction.`, and `POST /utxo/unfreeze` refuses them until they are free. There is one exception: it does not refuse the coin of a claim on a channel without assets, and who frees that one takes it from the claim. A coin that was chosen for a child or a claim that is not made after all is free again at once.
 
+When the Electrum client's short timer expires while the node reads a
+script's history, the node tries that read up to twice more. Only a complete
+answer can establish that the history is empty. A refusal or a persistent
+timeout still reports an error.
+
 ### When the coins are free again
 
 | Coins | Set aside until |
